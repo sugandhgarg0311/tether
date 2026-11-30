@@ -26,7 +26,20 @@ def inside_project(session: Session, path: str) -> Path:
             f"'{path}' is outside the project. "
             "Use a path relative to the project root, like 'src/app.py'."
         )
+    if is_secret(Path(full).relative_to(root)):
+        raise ToolError(
+            f"'{path}' is a secret file (.env or .git), so file tools may not open it. "
+            "Don't retry; ask the user if you need something from it."
+        )
     return Path(full)
+
+
+def is_secret(relative: Path) -> bool:
+    """`.env`, `.env.*` or anything under a `.git` folder, in any case (Windows)."""
+    # Checked on the resolved path, so a symlink named 'notes' -> .env is caught too.
+    parts = [part.lower() for part in relative.parts]
+    name = parts[-1] if parts else ""
+    return ".git" in parts or name == ".env" or name.startswith(".env.")
 
 
 def read_text_lines(full: Path, path: str) -> list[str]:
