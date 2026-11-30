@@ -9,6 +9,7 @@ from harness.session import Session
 from harness.tools.registry import ToolError, ToolResult, ToolSpec
 
 DEFAULT_LIMIT = 200  # lines per read when the model gives no limit
+PATH = Field(description="File path relative to the project root, e.g. 'src/app.py'.")
 
 
 def inside_project(session: Session, path: str) -> Path:
@@ -30,16 +31,16 @@ def inside_project(session: Session, path: str) -> Path:
 
 def read_text_lines(full: Path, path: str) -> list[str]:
     """The file's lines, or a ToolError that uses the model's own `path` (not ours)."""
-    if not full.exists():
-        raise ToolError(
-            f"'{path}' does not exist. Check the path; it is relative to the project root."
-        )
     if full.is_dir():  # Windows reports reading a folder as "Permission denied"
         raise ToolError(
             f"'{path}' is a folder, not a file. Give the path of a file inside it."
         )
     try:
         return full.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        raise ToolError(
+            f"'{path}' does not exist. Check the path; it is relative to the project root."
+        ) from None
     except UnicodeDecodeError:
         raise ToolError(
             f"'{path}' is not a UTF-8 text file. read_file only reads text, not images or binaries."
@@ -47,9 +48,7 @@ def read_text_lines(full: Path, path: str) -> list[str]:
 
 
 class ReadFileArgs(BaseModel):
-    path: str = Field(
-        description="File path relative to the project root, e.g. 'src/app.py'."
-    )
+    path: str = PATH
     offset: int = Field(1, ge=1, description="First line to show, counting from 1.")
     limit: int = Field(
         DEFAULT_LIMIT,
@@ -75,17 +74,26 @@ def read_file(session: Session, args: ReadFileArgs) -> ToolResult:
 
 
 class WriteFileArgs(BaseModel):
-    path: str = Field(
-        description="File path relative to the project root, e.g. 'src/app.py'."
-    )
+    path: str = PATH
     content: str = Field(description="The complete new content of the file.")
 
 
-def uses_crlf(full: Path) -> bool:
-    """True if the file's first line break is \\r\\n (ADR 0019: one style per file)."""
-    data = full.read_bytes()
-    first = data.find(b"\n")
-    return first > 0 and data[first - 1 : first] == b"\r"
+def read_raw(full: Path) -> tuple[str, bool]:
+    """The file's exact text, and whether its first line break is \\r\\n (ADR 0019)."""
+    # newline="": see the real line endings, so they are kept on write.
+    with full.open(encoding="utf-8", newline="") as f:
+        text = f.read()
+    first_line, newline, _ = text.partition("\n")
+    return text, bool(newline) and first_line.endswith("\r")
+
+
+def save(session: Session, full: Path, text: str) -> None:
+    """Write exactly `text`, then count the file as read at its new mtime."""
+    full.parent.mkdir(parents=True, exist_ok=True)
+    # newline="": write exactly these characters; Windows would turn \n into \r\n.
+    with full.open("w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    session.files_read[full] = full.stat().st_mtime
 
 
 def with_endings(text: str, crlf: bool) -> str:
@@ -114,20 +122,13 @@ def write_file(session: Session, args: WriteFileArgs) -> ToolResult:
     if existed:  # a new file needs no read first
         check_fresh(session, full, args.path)
     # A new file gets the model's text as sent; an existing one keeps its endings.
-    content = with_endings(args.content, uses_crlf(full)) if existed else args.content
-    full.parent.mkdir(parents=True, exist_ok=True)
-    # newline="": write exactly these characters; Windows would turn \n into \r\n.
-    with full.open("w", encoding="utf-8", newline="") as f:
-        f.write(content)
-    # The model knows what it just wrote, so the file counts as read, at the new mtime.
-    session.files_read[full] = full.stat().st_mtime
+    content = with_endings(args.content, read_raw(full)[1]) if existed else args.content
+    save(session, full, content)  # the model knows what it wrote, so it counts as read
     return ToolResult(f"{'Updated' if existed else 'Created'} '{args.path}'.")
 
 
 class StrReplaceArgs(BaseModel):
-    path: str = Field(
-        description="File path relative to the project root, e.g. 'src/app.py'."
-    )
+    path: str = PATH
     old_str: str = Field(description="The exact text to replace, without line numbers.")
     new_str: str = Field(description="The text to put in its place.")
 
@@ -135,10 +136,7 @@ class StrReplaceArgs(BaseModel):
 def str_replace(session: Session, args: StrReplaceArgs) -> ToolResult:
     full = inside_project(session, args.path)
     check_fresh(session, full, args.path)
-    # newline="": see the file's real line endings, so they are kept on write.
-    with full.open(encoding="utf-8", newline="") as f:
-        text = f.read()
-    crlf = uses_crlf(full)
+    text, crlf = read_raw(full)
     old = with_endings(args.old_str, crlf)
     new = with_endings(args.new_str, crlf)
 
@@ -149,9 +147,7 @@ def str_replace(session: Session, args: StrReplaceArgs) -> ToolResult:
             "including spaces and indentation. Read the file again and copy the text "
             "without the line numbers that read_file adds."
         )
-    with full.open("w", encoding="utf-8", newline="") as f:
-        f.write(text[:at] + new + text[at + len(old) :])
-    session.files_read[full] = full.stat().st_mtime
+    save(session, full, text[:at] + new + text[at + len(old) :])
 
     first = text[:at].count("\n") + 1  # line number where the new text starts
     edited = args.new_str.replace("\r\n", "\n").split("\n")
