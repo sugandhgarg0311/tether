@@ -4,11 +4,14 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
-from harness.models import Limits, Model, ModelError, ModelResponse, ToolCall
+from harness.models import Gate, Limits, Model, ModelError, ModelResponse, ToolCall
 from harness.session import Session
-from harness.tools.registry import ToolResult, ToolSpec, dispatch, schemas
+from harness.tools.registry import ToolResult, ToolSpec, parse, plan, run, schemas
 
 DEFAULT_LIMITS = Limits()  # frozen, so safe to share
+AskUser = Callable[[str], bool]  # shows a preview, returns True for "yes"
+DECLINED = "User declined this edit; ask what they want instead."  # spec.md 6
+BLOCKED = "Error: command blocked by safety policy."
 
 
 @dataclass
@@ -22,6 +25,9 @@ def run_turn(
     user_text: str,
     model: Model,
     tools: dict[str, ToolSpec],
+    *,
+    gate: Gate,
+    ask_user: AskUser = lambda _: False,  # no prompt wired up means every ask is a no
     on_text: Callable[[str], None] = lambda _: None,
     limits: Limits = DEFAULT_LIMITS,
     clock: Callable[[], float] = time.monotonic,
@@ -31,7 +37,9 @@ def run_turn(
     session.messages.append({"role": "user", "content": user_text})
     session.log.event("user", text=user_text)
     try:
-        return run_steps(session, model, tools, on_text, limits, clock, started)
+        return run_steps(
+            session, model, tools, gate, ask_user, on_text, limits, clock, started
+        )
     except KeyboardInterrupt:  # Ctrl+C ends the turn, not the session
         cancel_unanswered_calls(session)
         return end_turn(
@@ -43,6 +51,8 @@ def run_steps(
     session: Session,
     model: Model,
     tools: dict[str, ToolSpec],
+    gate: Gate,
+    ask_user: AskUser,
     on_text: Callable[[str], None],
     limits: Limits,
     clock: Callable[[], float],
@@ -68,7 +78,7 @@ def run_steps(
                 skipped = ToolResult(f"Skipped: {reason} reached.", is_error=True)
                 add_tool_result(session, call, skipped, 0)
             else:
-                run_tool_call(session, call, tools)
+                run_tool_call(session, call, tools, gate, ask_user)
 
 
 def cancel_unanswered_calls(session: Session) -> None:
@@ -157,11 +167,60 @@ def call_model(
     return reply
 
 
-def run_tool_call(session: Session, call: ToolCall, tools: dict[str, ToolSpec]) -> None:
+def run_tool_call(
+    session: Session,
+    call: ToolCall,
+    tools: dict[str, ToolSpec],
+    gate: Gate,
+    ask_user: AskUser,
+) -> None:
     started = time.monotonic()
-    result = dispatch(session, call, tools)
+    result = gated_dispatch(session, call, tools, gate, ask_user)
     session.tool_calls += 1
     add_tool_result(session, call, result, round((time.monotonic() - started) * 1000))
+
+
+def gated_dispatch(
+    session: Session,
+    call: ToolCall,
+    tools: dict[str, ToolSpec],
+    gate: Gate,
+    ask_user: AskUser,
+) -> ToolResult:
+    """Parse, then allow / ask / deny (ADR 0022, 0033), then run the tool."""
+    parsed = parse(call, tools)
+    if isinstance(parsed, ToolResult):  # bad name or arguments: nothing to ask about
+        return parsed
+    spec, args = parsed
+    verdict = gate.check(call.name, call.raw_args)
+    if verdict == "allow":
+        return run(session, spec, args)
+    if verdict == "deny":
+        log_permission(session, call, verdict, approved=False)
+        return ToolResult(BLOCKED, is_error=True)
+
+    if spec.plan:  # a file edit: show its diff
+        edit = plan(session, spec, args)
+        if isinstance(edit, ToolResult):  # it would fail anyway: don't ask the user
+            return edit
+        preview = gate.diff(edit.path, edit.before, edit.after)
+    else:
+        preview = gate.format_preview(call.name, call.raw_args)
+    approved = ask_user(preview)  # Ctrl+C here ends the turn as interrupted
+    log_permission(session, call, verdict, approved)
+    if not approved:
+        return ToolResult(DECLINED, is_error=True)
+    return run(session, spec, args)
+
+
+def log_permission(session: Session, call: ToolCall, verdict: str, approved: bool):
+    session.log.event(
+        "permission",
+        call_id=call.id,
+        tool=call.name,
+        verdict=verdict,
+        approved=approved,
+    )
 
 
 def add_tool_result(

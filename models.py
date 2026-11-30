@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Literal, Protocol
 
 
 class ModelError(Exception):
@@ -65,3 +65,11 @@ class Model(Protocol):
         on_text: Callable[[str], None],
         timeout: float,  # seconds left in the turn
     ) -> ModelResponse: ...
+
+
+class Gate(Protocol):
+    """Permission policy, injected so agent.py never imports permissions.py."""
+
+    def check(self, name: str, raw_args: str) -> Literal["allow", "ask", "deny"]: ...
+    def format_preview(self, name: str, raw_args: str) -> str: ...
+    def diff(self, path: str, before: str, after: str) -> str: ...
