@@ -1,0 +1,95 @@
+"""Terminal REPL: the only module that prints. Run: python -m harness.cli <project folder>"""
+
+import os
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Literal
+
+from harness.agent import run_turn
+from harness.config import load_config
+from harness.llm import OpenAIModel
+from harness.models import Limits, Model
+from harness.session import SESSIONS_DIR, Session, open_session
+from harness.tools.files import READ_FILE, STR_REPLACE, WRITE_FILE
+
+# bash joins in milestone 4 (ADR 0025).
+TOOLS = {spec.name: spec for spec in (READ_FILE, WRITE_FILE, STR_REPLACE)}
+EXIT_COMMANDS = {"/quit", "/exit"}  # ADR 0029
+
+
+def classify(line: str) -> Literal["exit", "empty", "task"]:
+    """Only slash commands are commands, so a bare 'done' still reaches the model."""
+    line = line.strip()
+    if line.lower() in EXIT_COMMANDS:
+        return "exit"
+    return "task" if line else "empty"
+
+
+def main() -> None:
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_dir():
+        print(
+            r"Usage: python -m harness.cli <project folder>   e.g. tests\fixtures\smoke_repo"
+        )
+        return
+    cwd = Path(sys.argv[1]).resolve()
+    config = load_config(os.environ, dotenv=Path.cwd() / ".env")
+    model = OpenAIModel(
+        model=config.model,
+        base_url=config.base_url,
+        timeout=config.llm_timeout,
+        api_key=config.api_key,
+    )
+    limits = Limits(
+        config.max_model_calls, config.max_tool_calls, config.max_wall_seconds
+    )
+    session = open_session(cwd, log_dir=SESSIONS_DIR, model=model.model)
+    print(f"Project: {cwd}\nModel:   {model.model}\nServer:  {model.base_url}")
+    print(f"Log:     {session.log.path}")
+    print("Exit:    /quit, /exit or Ctrl+D (Ctrl+Z Enter on Windows)")
+    try:
+        repl(session, model, limits)
+    finally:
+        session.log.close()
+
+
+def repl(
+    session: Session,
+    model: Model,
+    limits: Limits,
+    read_line: Callable[[str], str] = input,
+) -> None:
+    while True:
+        try:
+            line = read_line("\n> ")
+        except EOFError:  # Ctrl+D (Ctrl+Z Enter on Windows): quit
+            print()
+            return
+        except KeyboardInterrupt:  # Ctrl+C at the prompt clears the line (ADR 0029)
+            print()
+            continue
+        kind = classify(line)
+        if kind == "exit":
+            return
+        if kind == "empty":
+            continue
+        result = run_turn(
+            session, line.strip(), model, TOOLS, on_text=show_text, limits=limits
+        )
+        print()  # the reply itself was already streamed by show_text
+        if result.status == "error":
+            print(f"[error] {result.text} Is the model server (above) running?")
+        elif result.status != "done":
+            print(f"[{result.status}] {result.text}")
+        print(
+            f"({session.model_calls} model calls, {session.tool_calls} tool calls this turn)"
+        )
+
+
+def show_text(text: str) -> None:
+    """Print each streamed chunk the moment it arrives."""
+    print(text, end="", flush=True)
+
+
+if __name__ == "__main__":
+    main()
