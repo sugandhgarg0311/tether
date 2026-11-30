@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ValidationError
@@ -27,6 +28,19 @@ class ToolError(Exception):
 
 
 @dataclass(frozen=True)
+class Edit:
+    """A file change worked out but not yet written, so the user can see its diff."""
+
+    path: str  # as the model wrote it; shown in the diff
+    full: Path
+    before: str  # "" for a new file
+    after: str
+
+
+Planner = Callable[[Session, BaseModel], Edit]
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     name: str
     description: str  # a prompt for the model: what, when, when not, limits
@@ -34,6 +48,8 @@ class ToolSpec:
     handler: Handler
     risk: Literal["read", "write", "execute"]  # logged only in v1 (ADR 0004)
     sandboxed: bool  # True = runs in Docker (ADR 0008); set in code, never by the model
+    # Write tools: works out the edit so the user sees its diff before y/n (ADR 0033).
+    plan: Planner | None = None
 
 
 def schemas(tools: dict[str, ToolSpec]) -> list[dict]:
@@ -67,6 +83,16 @@ def dispatch(
     session: Session, call: ToolCall, tools: dict[str, ToolSpec]
 ) -> ToolResult:
     """Run one tool call and return the result the model will read."""
+    parsed = parse(call, tools)
+    if isinstance(parsed, ToolResult):
+        return parsed
+    return run(session, *parsed)
+
+
+def parse(
+    call: ToolCall, tools: dict[str, ToolSpec]
+) -> tuple[ToolSpec, BaseModel] | ToolResult:
+    """The tool and its validated arguments, or the error result for the model."""
     name = call.name
     if name not in tools:
         return failed(f"unknown tool '{name}'. Available: {', '.join(sorted(tools))}")
@@ -84,9 +110,23 @@ def dispatch(
         args = spec.parameters.model_validate(raw_args)
     except ValidationError as err:
         return failed(" ".join(describe(e) for e in err.errors()))
+    return spec, args
 
+
+def run(session: Session, spec: ToolSpec, args: BaseModel) -> ToolResult:
+    return safely(spec.name, lambda: spec.handler(session, args))
+
+
+def plan(session: Session, spec: ToolSpec, args: BaseModel) -> Edit | ToolResult:
+    """The edit a write tool would make, or the error it would give instead."""
+    assert spec.plan is not None
+    return safely(spec.name, lambda: spec.plan(session, args))
+
+
+def safely[T](name: str, step: Callable[[], T]) -> T | ToolResult:
+    """step(), with every tool failure turned into a result the model can read."""
     try:
-        return spec.handler(session, args)
+        return step()
     except ToolError as err:
         return failed(str(err))
     # Errors are results (CLAUDE.md). Never BaseException: Ctrl-C must still stop the run.

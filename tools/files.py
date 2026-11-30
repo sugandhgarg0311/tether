@@ -6,7 +6,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from harness.session import Session
-from harness.tools.registry import ToolError, ToolResult, ToolSpec
+from harness.tools.registry import Edit, ToolError, ToolResult, ToolSpec
 
 DEFAULT_LIMIT = 200  # lines per read when the model gives no limit
 PATH = Field(description="File path relative to the project root, e.g. 'src/app.py'.")
@@ -129,14 +129,22 @@ def check_fresh(session: Session, full: Path, path: str) -> None:
         )
 
 
-def write_file(session: Session, args: WriteFileArgs) -> ToolResult:
+def plan_write_file(session: Session, args: WriteFileArgs) -> Edit:
     full = inside_project(session, args.path)
-    existed = full.exists()
-    if existed:  # a new file needs no read first
-        check_fresh(session, full, args.path)
-    # A new file gets the model's text as sent; an existing one keeps its endings.
-    content = with_endings(args.content, read_raw(full)[1]) if existed else args.content
-    save(session, full, content)  # the model knows what it wrote, so it counts as read
+    if not full.exists():  # a new file needs no read first, and gets the text as sent
+        return Edit(args.path, full, "", args.content)
+    check_fresh(session, full, args.path)
+    before, crlf = read_raw(full)
+    return Edit(args.path, full, before, with_endings(args.content, crlf))  # ADR 0019
+
+
+def write_file(session: Session, args: WriteFileArgs) -> ToolResult:
+    # Planned again, not reused: the file may change while the user decides y/n.
+    edit = plan_write_file(session, args)
+    existed = edit.full.exists()
+    save(
+        session, edit.full, edit.after
+    )  # the model knows what it wrote: counts as read
     return ToolResult(f"{'Updated' if existed else 'Created'} '{args.path}'.")
 
 
@@ -146,7 +154,20 @@ class StrReplaceArgs(BaseModel):
     new_str: str = Field(description="The text to put in its place.")
 
 
+def plan_str_replace(session: Session, args: StrReplaceArgs) -> Edit:
+    return replace_once(session, args)[0]
+
+
 def str_replace(session: Session, args: StrReplaceArgs) -> ToolResult:
+    edit, first = replace_once(session, args)  # planned again: see write_file
+    save(session, edit.full, edit.after)
+    edited = args.new_str.replace("\r\n", "\n").split("\n")
+    numbered = [f"{n:>5}  {line}" for n, line in enumerate(edited, start=first)]
+    return ToolResult(f"Edited '{args.path}':\n" + "\n".join(numbered))
+
+
+def replace_once(session: Session, args: StrReplaceArgs) -> tuple[Edit, int]:
+    """The edit, and the line number where the new text starts."""
     full = inside_project(session, args.path)
     check_fresh(session, full, args.path)
     text, crlf = read_raw(full)
@@ -165,12 +186,8 @@ def str_replace(session: Session, args: StrReplaceArgs) -> ToolResult:
             f"old_str appears {count} times in '{args.path}', so the edit is ambiguous. "
             "Add surrounding lines to old_str to make it unique."
         )
-    save(session, full, text[:at] + new + text[at + len(old) :])
-
-    first = text[:at].count("\n") + 1  # line number where the new text starts
-    edited = args.new_str.replace("\r\n", "\n").split("\n")
-    numbered = [f"{n:>5}  {line}" for n, line in enumerate(edited, start=first)]
-    return ToolResult(f"Edited '{args.path}':\n" + "\n".join(numbered))
+    after = text[:at] + new + text[at + len(old) :]
+    return Edit(args.path, full, text, after), text[:at].count("\n") + 1
 
 
 READ_FILE = ToolSpec(
@@ -199,6 +216,7 @@ WRITE_FILE = ToolSpec(
     handler=write_file,
     risk="write",
     sandboxed=False,
+    plan=plan_write_file,
 )
 
 STR_REPLACE = ToolSpec(
@@ -213,4 +231,5 @@ STR_REPLACE = ToolSpec(
     handler=str_replace,
     risk="write",
     sandboxed=False,
+    plan=plan_str_replace,
 )
