@@ -10,6 +10,7 @@ from harness.agent import run_turn
 from harness.config import load_config
 from harness.llm import OpenAIModel
 from harness.models import Limits, Model
+from harness.permissions import PermissionGate
 from harness.session import SESSIONS_DIR, Session, open_session
 from harness.tools.files import READ_FILE, STR_REPLACE, WRITE_FILE
 
@@ -74,7 +75,14 @@ def repl(
         if kind == "empty":
             continue
         result = run_turn(
-            session, line.strip(), model, TOOLS, on_text=show_text, limits=limits
+            session,
+            line.strip(),
+            model,
+            TOOLS,
+            gate=PermissionGate(),
+            ask_user=lambda preview: ask_user(preview, read_line),
+            on_text=show_text,
+            limits=limits,
         )
         print()  # the reply itself was already streamed by show_text
         if result.status == "error":
@@ -84,6 +92,17 @@ def repl(
         print(
             f"({session.model_calls} model calls, {session.tool_calls} tool calls this turn)"
         )
+
+
+def ask_user(preview: str, read_line: Callable[[str], str] = input) -> bool:
+    """Show the diff or command; only 'y' or 'yes' approves. Ctrl+C propagates."""
+    print(f"\n{preview}")
+    try:
+        answer = read_line("Allow? [y/n] ")
+    except EOFError:  # Ctrl+D: no answer is not a yes
+        print()
+        return False
+    return answer.strip().lower() in {"y", "yes"}
 
 
 def show_text(text: str) -> None:
