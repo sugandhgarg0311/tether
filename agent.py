@@ -1,0 +1,182 @@
+"""run_turn(): call the model, run the tools it asks for, repeat until a plain reply."""
+
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+
+from harness.models import Limits, Model, ModelError, ModelResponse, ToolCall
+from harness.session import Session
+from harness.tools.registry import ToolResult, ToolSpec, dispatch, schemas
+
+DEFAULT_LIMITS = Limits()  # frozen, so safe to share
+
+
+@dataclass
+class TurnResult:
+    status: str  # done | budget_exceeded | interrupted | error (ADR 0002)
+    text: str
+
+
+def run_turn(
+    session: Session,
+    user_text: str,
+    model: Model,
+    tools: dict[str, ToolSpec],
+    on_text: Callable[[str], None] = lambda _: None,
+    limits: Limits = DEFAULT_LIMITS,
+    clock: Callable[[], float] = time.monotonic,
+) -> TurnResult:
+    started = clock()
+    session.model_calls = session.tool_calls = 0  # limits are per turn (ADR 0021)
+    session.messages.append({"role": "user", "content": user_text})
+    session.log.event("user", text=user_text)
+    try:
+        return run_steps(session, model, tools, on_text, limits, clock, started)
+    except KeyboardInterrupt:  # Ctrl+C ends the turn, not the session
+        cancel_unanswered_calls(session)
+        return end_turn(
+            session, clock() - started, "interrupted", "Interrupted by user."
+        )
+
+
+def run_steps(
+    session: Session,
+    model: Model,
+    tools: dict[str, ToolSpec],
+    on_text: Callable[[str], None],
+    limits: Limits,
+    clock: Callable[[], float],
+    started: float,
+) -> TurnResult:
+    while True:
+        # Checked BEFORE the call: never spend a call that is over the limit.
+        elapsed = clock() - started
+        if reason := tool_limit(session, limits, elapsed) or model_limit(
+            session, limits
+        ):
+            return end_turn(session, elapsed, "budget_exceeded", reason)
+        time_left = limits.max_wall_seconds - elapsed
+        try:
+            reply = call_model(session, model, tools, on_text, time_left)
+        except ModelError as err:  # nothing was appended, so the history stays valid
+            return end_turn(session, clock() - started, "error", str(err))
+        if not reply.tool_calls:  # plain text means the model has finished
+            return end_turn(session, clock() - started, "done", reply.text)
+        for call in reply.tool_calls:
+            if reason := tool_limit(session, limits, clock() - started):
+                # Not run, but still answered: every tool_call id needs one result.
+                skipped = ToolResult(f"Skipped: {reason} reached.", is_error=True)
+                add_tool_result(session, call, skipped, 0)
+            else:
+                run_tool_call(session, call, tools)
+
+
+def cancel_unanswered_calls(session: Session) -> None:
+    """Give every tool call of the last assistant message a result, if it lacks one."""
+    answered: set[str] = set()
+    for message in reversed(session.messages):
+        if message["role"] == "tool":
+            answered.add(message["tool_call_id"])
+            continue
+        for call in message.get("tool_calls", []):  # the assistant message
+            if call["id"] not in answered:
+                cancelled = ToolResult("Cancelled by user.", is_error=True)
+                tool = ToolCall(
+                    call["id"], call["function"]["name"], call["function"]["arguments"]
+                )
+                add_tool_result(session, tool, cancelled, 0)
+        return
+
+
+def tool_limit(session: Session, limits: Limits, elapsed: float) -> str | None:
+    """A limit that blocks the next tool call (and so the next model call too)."""
+    if session.tool_calls >= limits.max_tool_calls:
+        return f"tool-call limit ({limits.max_tool_calls})"
+    if elapsed >= limits.max_wall_seconds:
+        return f"time limit ({limits.max_wall_seconds:g} s)"
+    return None
+
+
+def model_limit(session: Session, limits: Limits) -> str | None:
+    # Only gates model calls: the tools of the last allowed reply still run.
+    if session.model_calls >= limits.max_model_calls:
+        return f"model-call limit ({limits.max_model_calls})"
+    return None
+
+
+def end_turn(session: Session, elapsed: float, status: str, text: str) -> TurnResult:
+    session.log.event(
+        "turn_end",
+        status=status,
+        reason="" if status == "done" else text,
+        model_calls=session.model_calls,
+        tool_calls=session.tool_calls,
+        elapsed_s=round(elapsed, 3),
+    )
+    return TurnResult(status, text)
+
+
+def call_model(
+    session: Session,
+    model: Model,
+    tools: dict[str, ToolSpec],
+    on_text: Callable[[str], None],
+    timeout: float,
+) -> ModelResponse:
+    started = time.monotonic()
+    streamed: list[str] = []
+
+    def show_and_keep(text: str) -> None:
+        streamed.append(text)
+        on_text(text)
+
+    try:
+        reply = model.complete(session.messages, schemas(tools), show_and_keep, timeout)
+    except KeyboardInterrupt:
+        # Log what the user already saw; keep it out of the history (ADR 0030).
+        session.model_calls += 1
+        session.log.event(
+            "assistant_partial",
+            text="".join(streamed),
+            latency_ms=round((time.monotonic() - started) * 1000),
+        )
+        raise
+    message = reply.to_message_dict()
+    session.messages.append(message)
+    session.model_calls += 1
+    session.log.event(
+        "assistant",
+        text=reply.text,
+        tool_calls=message.get("tool_calls", []),
+        finish_reason=reply.finish_reason,
+        usage=asdict(reply.usage),
+        latency_ms=round((time.monotonic() - started) * 1000),
+        prompt_ms=reply.prompt_ms,
+        generation_ms=reply.generation_ms,
+    )
+    return reply
+
+
+def run_tool_call(session: Session, call: ToolCall, tools: dict[str, ToolSpec]) -> None:
+    started = time.monotonic()
+    result = dispatch(session, call, tools)
+    session.tool_calls += 1
+    add_tool_result(session, call, result, round((time.monotonic() - started) * 1000))
+
+
+def add_tool_result(
+    session: Session, call: ToolCall, result: ToolResult, duration_ms: int
+) -> None:
+    # Every tool_call id needs exactly one tool message, or the API rejects the history.
+    session.messages.append(
+        {"role": "tool", "tool_call_id": call.id, "content": result.content}
+    )
+    session.log.event(
+        "tool_result",
+        call_id=call.id,
+        tool=call.name,
+        args=call.raw_args,  # raw text, as the model sent it
+        content=result.content,
+        is_error=result.is_error,
+        duration_ms=duration_ms,
+    )
