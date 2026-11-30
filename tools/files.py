@@ -160,6 +160,11 @@ def str_replace(session: Session, args: StrReplaceArgs) -> ToolResult:
             "including spaces and indentation. Read the file again and copy the text "
             "without the line numbers that read_file adds."
         )
+    if (count := text.count(old)) > 1:
+        raise ToolError(
+            f"old_str appears {count} times in '{args.path}', so the edit is ambiguous. "
+            "Add surrounding lines to old_str to make it unique."
+        )
     save(session, full, text[:at] + new + text[at + len(old) :])
 
     first = text[:at].count("\n") + 1  # line number where the new text starts
