@@ -12,10 +12,10 @@ from harness.llm import OpenAIModel
 from harness.models import Limits, Model
 from harness.permissions import PermissionGate
 from harness.session import SESSIONS_DIR, Session, open_session
-from harness.tools.files import READ_FILE, STR_REPLACE, WRITE_FILE
+from harness.tools.files import LIST_FILES, READ_FILE, STR_REPLACE, WRITE_FILE
 
 # bash joins in milestone 4 (ADR 0025).
-TOOLS = {spec.name: spec for spec in (READ_FILE, WRITE_FILE, STR_REPLACE)}
+TOOLS = {spec.name: spec for spec in (LIST_FILES, READ_FILE, WRITE_FILE, STR_REPLACE)}
 EXIT_COMMANDS = {"/quit", "/exit"}  # ADR 0029
 
 

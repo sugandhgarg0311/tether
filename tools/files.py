@@ -86,6 +86,56 @@ def read_file(session: Session, args: ReadFileArgs) -> ToolResult:
     return ToolResult("\n".join(numbered))
 
 
+IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "dist", "build"}
+MAX_ENTRIES = 200  # spec.md 5
+
+
+class ListFilesArgs(BaseModel):
+    path: str = Field(
+        ".", description="Folder relative to the project root; '.' is the root."
+    )
+    max_depth: int = Field(
+        2, ge=1, description="How many folder levels to list (default 2)."
+    )
+
+
+def list_files(session: Session, args: ListFilesArgs) -> ToolResult:
+    full = inside_project(session, args.path)
+    if not full.exists():
+        raise ToolError(
+            f"'{args.path}' does not exist. Call list_files with path '.' to see the project."
+        )
+    if not full.is_dir():
+        raise ToolError(
+            f"'{args.path}' is a file, not a folder. Read it with read_file."
+        )
+
+    root = Path(os.path.realpath(session.cwd))
+    entries: list[str] = []
+    # ponytail: walks every listed folder even past the 200 cap, so the footer can count.
+    for folder, dirs, files in os.walk(full):
+        here = Path(folder)
+        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not is_secret(Path(d))]
+        entries += [(here / d).relative_to(root).as_posix() + "/" for d in dirs]
+        entries += [
+            (here / f).relative_to(root).as_posix()
+            for f in files
+            if not is_secret(Path(f))
+        ]
+        if len(here.relative_to(full).parts) + 1 >= args.max_depth:
+            dirs[:] = []  # listed above, but not entered
+
+    if not entries:
+        return ToolResult(f"'{args.path}' is empty.")
+    entries.sort()
+    if len(entries) > MAX_ENTRIES:
+        total = len(entries)
+        entries[MAX_ENTRIES:] = [
+            f"[{MAX_ENTRIES} of {total} entries shown. List a subfolder (path) to see the rest.]"
+        ]
+    return ToolResult("\n".join(entries))
+
+
 class WriteFileArgs(BaseModel):
     path: str = PATH
     content: str = Field(description="The complete new content of the file.")
@@ -189,6 +239,20 @@ def replace_once(session: Session, args: StrReplaceArgs) -> tuple[Edit, int]:
     after = text[:at] + new + text[at + len(old) :]
     return Edit(args.path, full, text, after), text[:at].count("\n") + 1
 
+
+LIST_FILES = ToolSpec(
+    name="list_files",
+    description=(
+        "List the files and folders in a project folder, as paths from the project root; "
+        "folders end in '/'. Use it to find files before reading them. "
+        "Shows max_depth levels (default 2) and at most 200 entries. "
+        "Skips .git, node_modules, __pycache__, .venv, dist, build and .env files."
+    ),
+    parameters=ListFilesArgs,
+    handler=list_files,
+    risk="read",
+    sandboxed=False,
+)
 
 READ_FILE = ToolSpec(
     name="read_file",
