@@ -21,6 +21,7 @@ from harness.tools.registry import ToolResult, ToolSpec, parse, plan, run, schem
 
 DEFAULT_LIMITS = Limits()  # frozen, so safe to share
 AskUser = Callable[[str], bool]  # shows a preview, returns True for "yes"
+ContextInjector = Callable[[list[dict], Session], list[dict]]
 DECLINED = "User declined this edit; ask what they want instead."  # spec.md 6
 BLOCKED = "Error: command blocked by safety policy."
 
@@ -42,6 +43,7 @@ def run_turn(
     on_text: Callable[[str], None] = lambda _: None,
     limits: Limits = DEFAULT_LIMITS,
     clock: Callable[[], float] = time.monotonic,
+    inject_context: ContextInjector | None = None,
 ) -> TurnResult:
     started = clock()
     session.model_calls = session.tool_calls = 0  # limits are per turn (ADR 0021)
@@ -64,6 +66,7 @@ def run_turn(
             clock,
             started,
             usage_before,
+            inject_context,
         )
     except KeyboardInterrupt:  # Ctrl+C ends the turn, not the session
         cancel_unanswered_calls(session)
@@ -103,6 +106,7 @@ def run_steps(
     clock: Callable[[], float],
     started: float,
     usage_before: TokenUsage,
+    inject_context: ContextInjector | None = None,
 ) -> TurnResult:
     while True:
         # Checked BEFORE the call: never spend a call that is over the limit.
@@ -111,7 +115,14 @@ def run_steps(
                 session, clock() - started, "budget_exceeded", reason, usage_before
             )
         try:
-            reply = call_model(session, model, tools, on_text, limits=limits)
+            reply = call_model(
+                session,
+                model,
+                tools,
+                on_text,
+                limits=limits,
+                inject_context=inject_context,
+            )
         except ModelError as err:  # nothing was appended, so the history stays valid
             return end_turn(session, clock() - started, "error", str(err), usage_before)
         if not reply.tool_calls:  # plain text means the model has finished
@@ -187,6 +198,7 @@ def call_model(
     on_text: Callable[[str], None],
     *,
     limits: Limits = DEFAULT_LIMITS,
+    inject_context: ContextInjector | None = None,
 ) -> ModelResponse:
     started = time.monotonic()
     streamed: list[str] = []
@@ -217,8 +229,14 @@ def call_model(
     ):
         compact_session(session, model, keep_recent_turns=limits.keep_recent_turns)
 
+    payload = (
+        inject_context(session.messages, session)
+        if inject_context
+        else session.messages
+    )
+
     try:
-        reply = model.complete(session.messages, tool_schemas, show_and_keep)
+        reply = model.complete(payload, tool_schemas, show_and_keep)
     except KeyboardInterrupt:
         # Log what the user already saw; keep it out of the history (ADR 0030).
         session.model_calls += 1

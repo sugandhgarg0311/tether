@@ -8,6 +8,7 @@ from typing import Literal
 
 from harness.agent import compact_session, run_turn
 from harness.config import load_config
+from harness.context import reminder
 from harness.llm import OpenAIModel
 from harness.models import Limits, Model, ModelError
 from harness.permissions import PermissionGate
@@ -17,6 +18,11 @@ from harness.tools.files import LIST_FILES, READ_FILE, STR_REPLACE, WRITE_FILE
 # bash joins in milestone 4 (ADR 0025).
 TOOLS = {spec.name: spec for spec in (LIST_FILES, READ_FILE, WRITE_FILE, STR_REPLACE)}
 EXIT_COMMANDS = {"/quit", "/exit"}  # ADR 0029
+SYSTEM_PROMPT = (
+    "You are a focused coding assistant working inside a project directory. "
+    "Read files before answering questions or editing them, keep changes minimal "
+    "and exact, and report clearly what you did."
+)
 
 
 def classify(line: str) -> Literal["exit", "empty", "compact", "task"]:
@@ -51,7 +57,9 @@ def main() -> None:
         reply_reserve=config.reply_reserve,
         compact_threshold=config.compact_threshold,
     )
-    session = open_session(cwd, log_dir=SESSIONS_DIR, model=model.model)
+    session = open_session(
+        cwd, log_dir=SESSIONS_DIR, model=model.model, system_prompt=SYSTEM_PROMPT
+    )
     print(f"Project: {cwd}\nModel:   {model.model}\nServer:  {model.base_url}")
     print(f"Log:     {session.log.path}")
     print("Commands: /compact, /quit, /exit or Ctrl+D (Ctrl+Z Enter on Windows)")
@@ -103,6 +111,7 @@ def repl(
             ask_user=lambda preview: ask_user(preview, read_line),
             on_text=show_text,
             limits=limits,
+            inject_context=reminder,
         )
         print()  # the reply itself was already streamed by show_text
         if result.status == "error":
