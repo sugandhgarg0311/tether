@@ -16,7 +16,6 @@ class Config:
     compact_threshold: float = 0.80
     max_model_calls: int = 15  # per user turn (ADR 0021)
     max_tool_calls: int = 30
-    max_wall_seconds: float = 300.0
     llm_timeout: float = 120.0
     docker_image: str = "python:3.11-slim"
 
