@@ -25,14 +25,13 @@ class OpenAIModel:
         messages: list[dict],
         tools: list[dict],
         on_text: Callable[[str], None],
-        timeout: float,
     ) -> ModelResponse:
         return complete(
             messages,
             tools,
             model=self.model,
             base_url=self.base_url,
-            timeout=min(self.timeout, timeout),  # never past the turn's time limit
+            timeout=self.timeout,
             on_text=on_text,
             api_key=self.api_key,
             temperature=self.temperature,
@@ -105,9 +104,10 @@ def read_stream(
             if time.monotonic() > deadline:
                 raise ModelError(f"model request timed out after {timeout:g} s")
             if chunk.usage:  # the last chunk, when the server honours include_usage
-                usage = TokenUsage(
-                    chunk.usage.prompt_tokens, chunk.usage.completion_tokens
-                )
+                prompt = chunk.usage.prompt_tokens or 0
+                completion = chunk.usage.completion_tokens or 0
+                total = chunk.usage.total_tokens or (prompt + completion)
+                usage = TokenUsage(prompt, completion, total)
             if not chunk.choices:
                 continue
             last_at = time.monotonic()

@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Self
 
+from harness.models import TokenUsage
+
 # Outside every repo, so logs are never committed or read by the file tools.
 SESSIONS_DIR = Path.home() / ".my-agent" / "sessions"
 
@@ -73,10 +75,13 @@ class Session:
     files_read: dict[Path, float] = field(default_factory=dict)
     model_calls: int = 0
     tool_calls: int = 0
+    usage: TokenUsage = field(default_factory=TokenUsage)
     started_at: float = field(default_factory=time.monotonic)
 
 
-def open_session(cwd: Path, log_dir: Path, model: str) -> Session:
+def open_session(
+    cwd: Path, log_dir: Path, model: str, system_prompt: str | None = None
+) -> Session:
     """A new Session with its own log file, which starts with a session_start event."""
     session_id = uuid.uuid4().hex[:8]
     # Like 2026-11-19T16-57-03_a1b2c3d4.jsonl: sorts by time; '-' because ':' is
@@ -84,4 +89,5 @@ def open_session(cwd: Path, log_dir: Path, model: str) -> Session:
     stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S")
     log = SessionLog(log_dir / f"{stamp}_{session_id}.jsonl", session_id)
     log.event("session_start", cwd=cwd, model=model)
-    return Session(cwd=cwd, log=log, id=session_id)
+    messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
+    return Session(cwd=cwd, log=log, id=session_id, messages=messages)

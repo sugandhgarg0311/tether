@@ -4,7 +4,15 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
-from harness.models import Gate, Limits, Model, ModelError, ModelResponse, ToolCall
+from harness.models import (
+    Gate,
+    Limits,
+    Model,
+    ModelError,
+    ModelResponse,
+    TokenUsage,
+    ToolCall,
+)
 from harness.session import Session
 from harness.tools.registry import ToolResult, ToolSpec, parse, plan, run, schemas
 
@@ -34,16 +42,34 @@ def run_turn(
 ) -> TurnResult:
     started = clock()
     session.model_calls = session.tool_calls = 0  # limits are per turn (ADR 0021)
+    usage_before = TokenUsage(
+        session.usage.prompt_tokens,
+        session.usage.completion_tokens,
+        session.usage.total_tokens,
+    )
     session.messages.append({"role": "user", "content": user_text})
     session.log.event("user", text=user_text)
     try:
         return run_steps(
-            session, model, tools, gate, ask_user, on_text, limits, clock, started
+            session,
+            model,
+            tools,
+            gate,
+            ask_user,
+            on_text,
+            limits,
+            clock,
+            started,
+            usage_before,
         )
     except KeyboardInterrupt:  # Ctrl+C ends the turn, not the session
         cancel_unanswered_calls(session)
         return end_turn(
-            session, clock() - started, "interrupted", "Interrupted by user."
+            session,
+            clock() - started,
+            "interrupted",
+            "Interrupted by user.",
+            usage_before,
         )
 
 
@@ -57,23 +83,24 @@ def run_steps(
     limits: Limits,
     clock: Callable[[], float],
     started: float,
+    usage_before: TokenUsage,
 ) -> TurnResult:
     while True:
         # Checked BEFORE the call: never spend a call that is over the limit.
-        elapsed = clock() - started
-        if reason := tool_limit(session, limits, elapsed) or model_limit(
-            session, limits
-        ):
-            return end_turn(session, elapsed, "budget_exceeded", reason)
-        time_left = limits.max_wall_seconds - elapsed
+        if reason := tool_limit(session, limits) or model_limit(session, limits):
+            return end_turn(
+                session, clock() - started, "budget_exceeded", reason, usage_before
+            )
         try:
-            reply = call_model(session, model, tools, on_text, time_left)
+            reply = call_model(session, model, tools, on_text)
         except ModelError as err:  # nothing was appended, so the history stays valid
-            return end_turn(session, clock() - started, "error", str(err))
+            return end_turn(session, clock() - started, "error", str(err), usage_before)
         if not reply.tool_calls:  # plain text means the model has finished
-            return end_turn(session, clock() - started, "done", reply.text)
+            return end_turn(
+                session, clock() - started, "done", reply.text, usage_before
+            )
         for call in reply.tool_calls:
-            if reason := tool_limit(session, limits, clock() - started):
+            if reason := tool_limit(session, limits):
                 # Not run, but still answered: every tool_call id needs one result.
                 skipped = ToolResult(f"Skipped: {reason} reached.", is_error=True)
                 add_tool_result(session, call, skipped, 0)
@@ -98,12 +125,10 @@ def cancel_unanswered_calls(session: Session) -> None:
         return
 
 
-def tool_limit(session: Session, limits: Limits, elapsed: float) -> str | None:
+def tool_limit(session: Session, limits: Limits) -> str | None:
     """A limit that blocks the next tool call (and so the next model call too)."""
     if session.tool_calls >= limits.max_tool_calls:
         return f"tool-call limit ({limits.max_tool_calls})"
-    if elapsed >= limits.max_wall_seconds:
-        return f"time limit ({limits.max_wall_seconds:g} s)"
     return None
 
 
@@ -114,13 +139,23 @@ def model_limit(session: Session, limits: Limits) -> str | None:
     return None
 
 
-def end_turn(session: Session, elapsed: float, status: str, text: str) -> TurnResult:
+def end_turn(
+    session: Session,
+    elapsed: float,
+    status: str,
+    text: str,
+    usage_before: TokenUsage,
+) -> TurnResult:
     session.log.event(
         "turn_end",
         status=status,
         reason="" if status == "done" else text,
         model_calls=session.model_calls,
         tool_calls=session.tool_calls,
+        prompt_tokens=session.usage.prompt_tokens - usage_before.prompt_tokens,
+        completion_tokens=session.usage.completion_tokens
+        - usage_before.completion_tokens,
+        total_tokens=session.usage.total_tokens - usage_before.total_tokens,
         elapsed_s=round(elapsed, 3),
     )
     return TurnResult(status, text)
@@ -131,7 +166,6 @@ def call_model(
     model: Model,
     tools: dict[str, ToolSpec],
     on_text: Callable[[str], None],
-    timeout: float,
 ) -> ModelResponse:
     started = time.monotonic()
     streamed: list[str] = []
@@ -141,7 +175,7 @@ def call_model(
         on_text(text)
 
     try:
-        reply = model.complete(session.messages, schemas(tools), show_and_keep, timeout)
+        reply = model.complete(session.messages, schemas(tools), show_and_keep)
     except KeyboardInterrupt:
         # Log what the user already saw; keep it out of the history (ADR 0030).
         session.model_calls += 1
@@ -154,6 +188,9 @@ def call_model(
     message = reply.to_message_dict()
     session.messages.append(message)
     session.model_calls += 1
+    session.usage.prompt_tokens += reply.usage.prompt_tokens
+    session.usage.completion_tokens += reply.usage.completion_tokens
+    session.usage.total_tokens += reply.usage.total_tokens
     session.log.event(
         "assistant",
         text=reply.text,

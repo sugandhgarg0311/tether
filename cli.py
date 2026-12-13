@@ -42,7 +42,11 @@ def main() -> None:
         api_key=config.api_key,
     )
     limits = Limits(
-        config.max_model_calls, config.max_tool_calls, config.max_wall_seconds
+        max_model_calls=config.max_model_calls,
+        max_tool_calls=config.max_tool_calls,
+        context_window=config.context_window,
+        reply_reserve=config.reply_reserve,
+        compact_threshold=config.compact_threshold,
     )
     session = open_session(cwd, log_dir=SESSIONS_DIR, model=model.model)
     print(f"Project: {cwd}\nModel:   {model.model}\nServer:  {model.base_url}")
@@ -90,7 +94,10 @@ def repl(
         elif result.status != "done":
             print(f"[{result.status}] {result.text}")
         print(
-            f"({session.model_calls} model calls, {session.tool_calls} tool calls this turn)"
+            f"({session.model_calls} model calls, {session.tool_calls} tool calls; "
+            f"tokens: {session.usage.prompt_tokens} prompt, "
+            f"{session.usage.completion_tokens} completion, "
+            f"{session.usage.total_tokens} total)"
         )
 
 

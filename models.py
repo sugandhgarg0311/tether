@@ -28,6 +28,7 @@ class ToolCall:
 class TokenUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    total_tokens: int = 0
 
 
 @dataclass
@@ -48,11 +49,15 @@ class ModelResponse:
 
 @dataclass(frozen=True)
 class Limits:
-    """Per-turn limits (ADR 0021); cli.py fills them from Config."""
+    """Per-turn and context-window limits (ADR 0021, 0023); cli.py fills them from Config."""
 
     max_model_calls: int = 15
     max_tool_calls: int = 30
-    max_wall_seconds: float = 300.0
+    context_window: int = 32768
+    reply_reserve: int = 4096
+    compact_threshold: float = 0.80
+    mask_threshold: float = 0.50
+    keep_recent_turns: int = 4
 
 
 class Model(Protocol):
@@ -63,7 +68,6 @@ class Model(Protocol):
         messages: list[dict],
         tools: list[dict],
         on_text: Callable[[str], None],
-        timeout: float,  # seconds left in the turn
     ) -> ModelResponse: ...
 
 
