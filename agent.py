@@ -4,6 +4,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
+from harness.history import fit
 from harness.models import (
     Gate,
     Limits,
@@ -92,7 +93,7 @@ def run_steps(
                 session, clock() - started, "budget_exceeded", reason, usage_before
             )
         try:
-            reply = call_model(session, model, tools, on_text)
+            reply = call_model(session, model, tools, on_text, limits=limits)
         except ModelError as err:  # nothing was appended, so the history stays valid
             return end_turn(session, clock() - started, "error", str(err), usage_before)
         if not reply.tool_calls:  # plain text means the model has finished
@@ -166,6 +167,8 @@ def call_model(
     model: Model,
     tools: dict[str, ToolSpec],
     on_text: Callable[[str], None],
+    *,
+    limits: Limits = DEFAULT_LIMITS,
 ) -> ModelResponse:
     started = time.monotonic()
     streamed: list[str] = []
@@ -174,8 +177,23 @@ def call_model(
         streamed.append(text)
         on_text(text)
 
+    tool_schemas = schemas(tools)
+    budget = (
+        max(1, limits.context_window - limits.reply_reserve)
+        if limits.context_window > 0
+        else 0
+    )
+    fit(
+        session.messages,
+        budget,
+        context_window=limits.context_window,
+        mask_threshold=limits.mask_threshold,
+        keep_recent=limits.keep_recent_turns,
+        tools=tool_schemas,
+    )
+
     try:
-        reply = model.complete(session.messages, schemas(tools), show_and_keep)
+        reply = model.complete(session.messages, tool_schemas, show_and_keep)
     except KeyboardInterrupt:
         # Log what the user already saw; keep it out of the history (ADR 0030).
         session.model_calls += 1

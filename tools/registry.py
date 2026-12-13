@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ValidationError
 
+from harness.history import MAX_OUTPUT_CHARS, cap, spill
 from harness.models import ToolCall
 from harness.session import Session
 
@@ -114,7 +115,15 @@ def parse(
 
 
 def run(session: Session, spec: ToolSpec, args: BaseModel) -> ToolResult:
-    return safely(spec.name, lambda: spec.handler(session, args))
+    result = safely(spec.name, lambda: spec.handler(session, args))
+    if len(result.content) <= MAX_OUTPUT_CHARS:
+        return result
+    rel_path = spill(session.cwd, result.content)
+    return ToolResult(
+        content=cap(result.content, spill_path=rel_path),
+        is_error=result.is_error,
+        meta={**result.meta, "truncated": True, "spill_path": rel_path},
+    )
 
 
 def plan(session: Session, spec: ToolSpec, args: BaseModel) -> Edit | ToolResult:
