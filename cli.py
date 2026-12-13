@@ -6,10 +6,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
-from harness.agent import run_turn
+from harness.agent import compact_session, run_turn
 from harness.config import load_config
 from harness.llm import OpenAIModel
-from harness.models import Limits, Model
+from harness.models import Limits, Model, ModelError
 from harness.permissions import PermissionGate
 from harness.session import SESSIONS_DIR, Session, open_session
 from harness.tools.files import LIST_FILES, READ_FILE, STR_REPLACE, WRITE_FILE
@@ -19,11 +19,14 @@ TOOLS = {spec.name: spec for spec in (LIST_FILES, READ_FILE, WRITE_FILE, STR_REP
 EXIT_COMMANDS = {"/quit", "/exit"}  # ADR 0029
 
 
-def classify(line: str) -> Literal["exit", "empty", "task"]:
+def classify(line: str) -> Literal["exit", "empty", "compact", "task"]:
     """Only slash commands are commands, so a bare 'done' still reaches the model."""
     line = line.strip()
-    if line.lower() in EXIT_COMMANDS:
+    lowered = line.lower()
+    if lowered in EXIT_COMMANDS:
         return "exit"
+    if lowered == "/compact":
+        return "compact"
     return "task" if line else "empty"
 
 
@@ -51,7 +54,7 @@ def main() -> None:
     session = open_session(cwd, log_dir=SESSIONS_DIR, model=model.model)
     print(f"Project: {cwd}\nModel:   {model.model}\nServer:  {model.base_url}")
     print(f"Log:     {session.log.path}")
-    print("Exit:    /quit, /exit or Ctrl+D (Ctrl+Z Enter on Windows)")
+    print("Commands: /compact, /quit, /exit or Ctrl+D (Ctrl+Z Enter on Windows)")
     try:
         repl(session, model, limits)
     finally:
@@ -77,6 +80,19 @@ def repl(
         if kind == "exit":
             return
         if kind == "empty":
+            continue
+        if kind == "compact":
+            try:
+                compacted = compact_session(
+                    session, model, keep_recent_turns=limits.keep_recent_turns
+                )
+                print(
+                    "Compacted older turns."
+                    if compacted
+                    else "Not enough history to compact yet."
+                )
+            except ModelError as err:
+                print(f"[error] Compaction failed: {err}")
             continue
         result = run_turn(
             session,

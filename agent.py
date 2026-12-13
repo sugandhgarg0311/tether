@@ -4,7 +4,9 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
-from harness.history import fit
+from harness.compact import compact as compact_history
+from harness.compact import needed as compaction_needed
+from harness.history import estimate, fit
 from harness.models import (
     Gate,
     Limits,
@@ -72,6 +74,22 @@ def run_turn(
             "Interrupted by user.",
             usage_before,
         )
+
+
+def compact_session(session: Session, model: Model, keep_recent_turns: int = 4) -> bool:
+    """Summarize older turns in `session.messages` without altering the JSONL log."""
+    before = len(session.messages)
+    compacted = compact_history(session.messages, model, keep_recent=keep_recent_turns)
+    if compacted == session.messages:
+        return False
+    session.messages = compacted
+    session.log.event(
+        "compact",
+        before_messages=before,
+        after_messages=len(compacted),
+        estimated_tokens=estimate(compacted),
+    )
+    return True
 
 
 def run_steps(
@@ -191,6 +209,13 @@ def call_model(
         keep_recent=limits.keep_recent_turns,
         tools=tool_schemas,
     )
+    if compaction_needed(
+        session.messages,
+        limits.context_window,
+        limits.compact_threshold,
+        tools=tool_schemas,
+    ):
+        compact_session(session, model, keep_recent_turns=limits.keep_recent_turns)
 
     try:
         reply = model.complete(session.messages, tool_schemas, show_and_keep)
